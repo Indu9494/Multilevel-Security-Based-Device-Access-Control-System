@@ -1,0 +1,168 @@
+#include <lpc214x.h>
+#include <string.h>
+#include "lcd.h"
+#include "keypad.h"
+#include "i2c.h"
+#include "uart.h"
+
+#define EEPROM_ADDR      0xA0
+#define PASSWORD_LENGTH  4
+#define DC_MOTOR_PIN     10          // P0.10 for L293D enable
+
+// --- GLOBALS ---
+char password[PASSWORD_LENGTH+1];
+char entered_password[PASSWORD_LENGTH+1];
+char rfid[13];                 // 12-char RFID tag + null
+const char valid_rfid[] = "123456789ABC"; // Replace with your real tag
+
+// --- SIMPLE MS DELAY ---
+void delay_ms(unsigned int ms) {
+    // Blocking delay. For production, use hardware timer.
+    unsigned int i, j;
+    for (i=0; i<ms; i++)
+        for(j=0;j<3000;j++); // Approx for 1ms @ 12MHz, tune as needed
+}
+
+// --- EEPROM PASSWORD OPS ---
+void write_password_eeprom(const char* pwd) {
+    for(int i=0;i<PASSWORD_LENGTH;++i) {
+        i2c_byte_write(EEPROM_ADDR, i, pwd[i]);
+        delay_ms(10); // Allow eeprom write cycle
+    }
+}
+void read_password_eeprom(char* buf) {
+    for(int i=0;i<PASSWORD_LENGTH;++i)
+        buf[i] = i2c_byte_read(EEPROM_ADDR, i);
+    buf[PASSWORD_LENGTH] = '\0';
+}
+int check_password(const char* p1, const char* p2) {
+    return (strncmp(p1, p2, PASSWORD_LENGTH)==0);
+}
+
+// --- KEYPAD PASSWORD ENTRY ---
+void get_password(char* buf, const char* prompt) {
+    lcd_clear();
+    lcd_print(prompt);
+    int idx=0;
+    while(idx<PASSWORD_LENGTH) {
+        char key=keypad_getkey();
+        if(key != 0) {
+            buf[idx++]=key;
+            lcd_data('*');
+            delay_ms(300);
+        }
+    }
+    buf[PASSWORD_LENGTH]='\0';
+}
+
+// --- RFID CARD READ ---
+int check_rfid_card() {
+    lcd_clear();
+    lcd_print("Scan RFID:");
+    int n=0;
+    while(n < 12) {
+        char r = uart_read_char();
+        if(r) {
+            rfid[n++] = r;
+            lcd_data('*');
+        }
+    }
+    rfid[12]='\0';
+    if(strcmp(rfid, valid_rfid)==0)
+        return 1;
+    lcd_clear();
+    lcd_print("RFID Invalid!");
+    delay_ms(1200);
+    return 0;
+}
+
+// --- DC MOTOR CONTROL ---
+void door_open() {
+    lcd_clear();
+    lcd_print("Door Opened!");
+    IO0SET = 1<<DC_MOTOR_PIN;
+    delay_ms(3000);
+}
+void door_close() {
+    lcd_clear();
+    lcd_print("Door Closed!");
+    IO0CLR = 1<<DC_MOTOR_PIN;
+    delay_ms(1000);
+}
+
+// --- PASSWORD CHANGE ---
+void change_password() {
+    char curr[PASSWORD_LENGTH+1], newp[PASSWORD_LENGTH+1], conf[PASSWORD_LENGTH+1];
+    get_password(curr, "Cur Pwd:");
+    read_password_eeprom(password);
+    if(check_password(curr, password)) {
+        get_password(newp,  "New Pwd:");
+        get_password(conf,  "Conf New:");
+        if(check_password(newp, conf)) {
+            write_password_eeprom(newp);
+            lcd_clear();
+            lcd_print("Pwd Updated.");
+        } else {
+            lcd_clear();
+            lcd_print("No Match!");
+        }
+    } else {
+        lcd_clear();
+        lcd_print("Wrong Pwd!");
+    }
+    delay_ms(1200);
+}
+
+// --- MAIN MENU ---
+void menu() {
+    lcd_clear();
+    lcd_print("1:Enter Pwd");
+    lcd_goto_xy(1,0);
+    lcd_print("2:Edit Pwd");
+    char opt;
+    do { opt = keypad_getkey(); } while(opt != '1' && opt != '2');
+    if(opt == '1') {
+        get_password(entered_password, "Enter Pwd:");
+        read_password_eeprom(password);
+        if(check_password(entered_password, password)) {
+            door_open();
+            door_close();
+        } else {
+            lcd_clear();
+            lcd_print("Wrong Pwd!");
+            delay_ms(1200);
+        }
+    } else if(opt == '2') {
+        change_password();
+    }
+}
+
+// --- MAIN FUNCTION ---
+int main() {
+    // Peripheral Setup
+    lcd_init(); keypad_init(); uart_init(); i2c_init();
+    IO0DIR |= 1<<DC_MOTOR_PIN;    // Set P0.10 as output for DC motor
+
+    // On first boot, write default password if EEPROM is blank/erased
+    read_password_eeprom(password);
+    int blank = 1;
+    for(int i=0; i<PASSWORD_LENGTH; ++i)
+        if(password[i] != 0xFF)   // Many EEPROMs are 0xFF when blank
+            blank = 0;
+    if(blank)
+        write_password_eeprom("1234");
+
+    while(1) {
+        if(check_rfid_card()) menu();
+        delay_ms(400);
+    }
+}
+
+/*
+// Example UART char read for 9600 8N1 (use your actual uart.h code)
+char uart_read_char() {
+    while(!(U0LSR & 0x01));
+    return U0RBR;
+}
+// For keypad_getkey(), return 0 if no key pressed; blocking or non-blocking as per your driver
+*/
